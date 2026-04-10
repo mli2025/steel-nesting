@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>钢板自动排版 Demo</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="page">
+    <aside class="panel">
+      <h1>钢板自动排版 Demo</h1>
+      <p class="desc">输入钢板参数与零件需求，点击自动排版。</p>
+
+      <div class="field">
+        <label>钢板宽度(mm)</label>
+        <input id="plateWidth" type="number" value="1120" />
+      </div>
+      <div class="field">
+        <label>钢板高度(mm)</label>
+        <input id="plateHeight" type="number" value="1790" />
+      </div>
+      <div class="field">
+        <label>零件间距(mm)</label>
+        <input id="gap" type="number" value="10" />
+      </div>
+      <div class="field">
+        <label>边距(mm)</label>
+        <input id="margin" type="number" value="12" />
+      </div>
+
+      <h2>测试数据（可改）</h2>
+      <textarea id="partsInput" rows="12"></textarea>
+      <div class="hint">格式：编号,直径,数量,颜色</div>
+
+      <div class="actions">
+        <button id="autoNestBtn">自动排版</button>
+        <button id="exportBtn">导出结果(JSON)</button>
+      </div>
+
+      <div id="kpi" class="kpi"></div>
+    </aside>
+
+    <main class="canvas-wrap">
+      <canvas id="boardCanvas" width="820" height="620"></canvas>
+    </main>
+  </div>
+
+  <script src="./app.js"></script>
+</body>
+</html>

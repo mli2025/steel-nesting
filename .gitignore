@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+third_party/
+steel-nesting-demo.tar
+用户数据/contour_out/
+steel-nesting/
