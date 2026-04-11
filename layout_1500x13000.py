@@ -5,9 +5,11 @@ import hashlib
 import json
 import math
 import re
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
+import ezdxf
 from shapely import affinity
 from shapely.geometry import Polygon, box
 from shapely.ops import unary_union
@@ -21,6 +23,11 @@ FIT_EPS = 2.0
 STEP_X = 20.0
 STEP_Y = 20.0
 ROTATION_STEP_DEG = 10.0
+SIMILAR_AREA_RATIO = 0.22
+SECOND_SPLIT_MAX_W = 520.0
+SECOND_SPLIT_MIN_H = 1800.0
+FAST_EXPORT_ONLY = True
+DEEPNEST_COMPAT_SCALE = 72.0 / 25.4
 EXCLUDED_SOURCE_KEYWORDS = [
     # Keep empty by default; add keywords here only when you want to exclude products.
 ]
@@ -106,7 +113,16 @@ def build_piece_library(parts: list[Part], placements: list[Placement]) -> list[
     return rows
 
 
-def write_layout_preview(report: dict, out_dir: Path, piece_library: list[dict], svg_inline: str) -> Path:
+def write_layout_preview(
+    report: dict,
+    out_html: Path,
+    piece_library: list[dict],
+    svg_inline: str,
+    current_variant: str,
+    variant_map: dict[str, str],
+    export_dxf_name: str,
+    export_zip_name: str,
+) -> Path:
     stats = report["stats"]
     placements = report["placements"]
     unplaced = report["unplaced"]
@@ -154,6 +170,12 @@ def write_layout_preview(report: dict, out_dir: Path, piece_library: list[dict],
         ]
     ) or "<div>No piece library data</div>"
 
+    variant_map_js = json.dumps(variant_map, ensure_ascii=False)
+    sf_checked = "checked" if "sf1" in current_variant else ""
+    pc_checked = "checked" if "pc1" in current_variant else ""
+    op_checked = "checked" if "op1" in current_variant else ""
+    sa_checked = "checked" if "sa1" in current_variant else ""
+
     html = f"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -162,13 +184,13 @@ def write_layout_preview(report: dict, out_dir: Path, piece_library: list[dict],
   <title>Layout Preview 1500x13000</title>
   <style>
     body {{ margin: 0; font-family: "Segoe UI","Microsoft YaHei",sans-serif; background:#0b1220; color:#dbeafe; }}
-    .wrap {{ max-width: 1800px; margin: 0 auto; padding: 18px; }}
+    .wrap {{ max-width: 1400px; margin: 0 auto; padding: 18px; }}
     h1 {{ margin: 0 0 8px; font-size: 24px; }}
     .kpis {{ display:grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap:10px; margin: 12px 0 16px; }}
     .kpi {{ background:#111827; border:1px solid #334155; border-radius:8px; padding:10px; }}
     .kpi b {{ display:block; font-size:20px; color:#22d3ee; }}
     .panel {{ background:#111827; border:1px solid #334155; border-radius:10px; padding:12px; margin-bottom:14px; }}
-    .toolbar {{ display:flex; gap:8px; margin-bottom:10px; align-items:center; flex-wrap:wrap; }}
+    .toolbar {{ display:flex; gap:8px; margin-bottom:10px; }}
     .btn {{ background:#0f172a; color:#dbeafe; border:1px solid #334155; border-radius:6px; padding:6px 12px; cursor:pointer; }}
     .btn.active {{ border-color:#22d3ee; color:#22d3ee; }}
     .canvas {{ height:760px; display:grid; place-items:center; background:#020617; border:1px solid #334155; border-radius:8px; overflow:auto; }}
@@ -176,8 +198,6 @@ def write_layout_preview(report: dict, out_dir: Path, piece_library: list[dict],
     .main-svg-wrap svg {{ width:100%; max-height:740px; height:auto; }}
     .rot-90 {{ transform: rotate(90deg); width:auto; max-width:740px; max-height:none; height:100%; }}
     .main-piece {{ transition: opacity .12s ease, stroke-width .12s ease, filter .12s ease; }}
-    .draggable-piece {{ cursor: grab; }}
-    .draggable-piece.dragging {{ cursor: grabbing; }}
     #layoutSvg.dimmed .main-piece {{ opacity:0.18; }}
     #layoutSvg .main-piece.selected {{
       opacity:1 !important;
@@ -196,7 +216,6 @@ def write_layout_preview(report: dict, out_dir: Path, piece_library: list[dict],
     .swatch {{ display:inline-block; width:10px; height:10px; border-radius:2px; vertical-align:middle; margin-right:5px; border:1px solid #94a3b8; }}
     .lib-svg {{ border:1px solid #334155; border-radius:6px; overflow:hidden; }}
     .meta .ok {{ color:#22c55e; }}
-    .hint {{ color:#93c5fd; font-size:12px; }}
     table {{ width:100%; border-collapse:collapse; font-size:12px; }}
     th, td {{ border-bottom:1px solid #334155; padding:6px; text-align:left; vertical-align:top; }}
     th {{ color:#93c5fd; }}
@@ -217,8 +236,13 @@ def write_layout_preview(report: dict, out_dir: Path, piece_library: list[dict],
       <div class="toolbar">
         <button id="btnVertical" class="btn active" type="button">竖向</button>
         <button id="btnHorizontal" class="btn" type="button">横向</button>
-        <button id="btnResetDrag" class="btn" type="button">重置拖动</button>
-        <span class="hint">可拖动主图中的零件（含右侧未放入片）手工试摆</span>
+        <label class="meta"><input id="optSkeletonFirst" type="checkbox" {sf_checked}/> 异形优先</label>
+        <label class="meta"><input id="optPreferContact" type="checkbox" {pc_checked}/> 贴边优先</label>
+        <label class="meta"><input id="optOppositePair" type="checkbox" {op_checked}/> 对向成对</label>
+        <label class="meta"><input id="optSimilarArea" type="checkbox" {sa_checked}/> 相近面积优先(未切分)</label>
+        <button id="btnRecalc" class="btn" type="button">计算</button>
+        <button id="btnExportDxf" class="btn" type="button">导出DXF</button>
+        <button id="btnExportZip" class="btn" type="button">导出切片ZIP</button>
       </div>
       <div class="canvas">
         <div id="layoutSvgWrap" class="main-svg-wrap">
@@ -255,7 +279,13 @@ def write_layout_preview(report: dict, out_dir: Path, piece_library: list[dict],
       const svgWrap = document.getElementById("layoutSvgWrap");
       const btnV = document.getElementById("btnVertical");
       const btnH = document.getElementById("btnHorizontal");
-      const btnReset = document.getElementById("btnResetDrag");
+      const btnRecalc = document.getElementById("btnRecalc");
+      const btnExportDxf = document.getElementById("btnExportDxf");
+      const btnExportZip = document.getElementById("btnExportZip");
+      const optSF = document.getElementById("optSkeletonFirst");
+      const optPC = document.getElementById("optPreferContact");
+      const optOP = document.getElementById("optOppositePair");
+      const optSA = document.getElementById("optSimilarArea");
       const layoutSvg = document.getElementById("layoutSvg");
       if (!svgWrap || !btnV || !btnH || !layoutSvg) return;
 
@@ -273,6 +303,34 @@ def write_layout_preview(report: dict, out_dir: Path, piece_library: list[dict],
 
       btnV.addEventListener("click", function () {{ setMode(false); }});
       btnH.addEventListener("click", function () {{ setMode(true); }});
+      const variantMap = {variant_map_js};
+      function jumpVariant() {{
+        if (!optSF || !optPC || !optOP || !optSA) return;
+        const k = `sf${{optSF.checked ? 1 : 0}}_pc${{optPC.checked ? 1 : 0}}_op${{optOP.checked ? 1 : 0}}_sa${{optSA.checked ? 1 : 0}}`;
+        const f = variantMap[k];
+        if (f) window.location.href = f;
+      }}
+      if (btnRecalc) btnRecalc.addEventListener("click", jumpVariant);
+      if (btnExportDxf) {{
+        btnExportDxf.addEventListener("click", function () {{
+          const a = document.createElement("a");
+          a.href = encodeURI("{html_lib.escape(export_dxf_name, quote=True)}");
+          a.download = "{html_lib.escape(export_dxf_name, quote=True)}";
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+        }});
+      }}
+      if (btnExportZip) {{
+        btnExportZip.addEventListener("click", function () {{
+          const a = document.createElement("a");
+          a.href = encodeURI("{html_lib.escape(export_zip_name, quote=True)}");
+          a.download = "{html_lib.escape(export_zip_name, quote=True)}";
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+        }});
+      }}
 
       const rows = Array.from(document.querySelectorAll(".piece-row"));
       const cards = Array.from(document.querySelectorAll(".piece-card"));
@@ -306,71 +364,12 @@ def write_layout_preview(report: dict, out_dir: Path, piece_library: list[dict],
           selectByKey(c.dataset.pieceKey);
         }});
       }});
-
-      function toSvgPoint(evt) {{
-        const pt = layoutSvg.createSVGPoint();
-        pt.x = evt.clientX;
-        pt.y = evt.clientY;
-        return pt.matrixTransform(layoutSvg.getScreenCTM().inverse());
-      }}
-      function parsePoints(el) {{
-        return (el.getAttribute("points") || "")
-          .trim()
-          .split(/\\s+/)
-          .map(s => s.split(",").map(Number))
-          .filter(p => p.length === 2 && Number.isFinite(p[0]) && Number.isFinite(p[1]));
-      }}
-      function writePoints(el, pts) {{
-        el.setAttribute("points", pts.map(p => `${{p[0].toFixed(2)}},${{p[1].toFixed(2)}}`).join(" "));
-      }}
-      function translatePoints(pts, dx, dy) {{
-        return pts.map(p => [p[0] + dx, p[1] + dy]);
-      }}
-
-      let drag = null;
-      svgPieces.forEach(piece => {{
-        piece.addEventListener("pointerdown", function (evt) {{
-          const p = toSvgPoint(evt);
-          drag = {{
-            el: piece,
-            start: p,
-            basePts: parsePoints(piece),
-          }};
-          piece.classList.add("dragging");
-          piece.setPointerCapture(evt.pointerId);
-          selectByKey(piece.dataset.pieceKey);
-          evt.preventDefault();
-        }});
-        piece.addEventListener("pointermove", function (evt) {{
-          if (!drag || drag.el !== piece) return;
-          const p = toSvgPoint(evt);
-          const dx = p.x - drag.start.x;
-          const dy = p.y - drag.start.y;
-          writePoints(piece, translatePoints(drag.basePts, dx, dy));
-        }});
-        piece.addEventListener("pointerup", function (evt) {{
-          if (!drag || drag.el !== piece) return;
-          piece.classList.remove("dragging");
-          drag = null;
-          piece.releasePointerCapture(evt.pointerId);
-        }});
-      }});
-
-      if (btnReset) {{
-        btnReset.addEventListener("click", function () {{
-          svgPieces.forEach(piece => {{
-            const orig = piece.getAttribute("data-orig-points");
-            if (orig) piece.setAttribute("points", orig);
-          }});
-          clearSelection();
-        }});
-      }}
     }})();
   </script>
 </body>
 </html>
 """
-    out = out_dir / "layout_preview.html"
+    out = out_html
     out.write_text(html, encoding="utf-8")
     return out
 
@@ -428,11 +427,75 @@ def _slice_poly_by_bands(poly: Polygon, max_width: float) -> list[list[tuple[flo
     return pieces
 
 
+def _subsplit_by_long_edge(vertices: list[tuple[float, float]], max_dim: float) -> list[list[tuple[float, float]]]:
+    """If bbox long edge > max_dim, split equally along long axis."""
+    v = normalize_vertices(vertices)
+    w, h = bbox(v)
+    if max(w, h) <= max_dim + FIT_EPS:
+        return [v]
+
+    poly = Polygon(v)
+    if not poly.is_valid:
+        poly = poly.buffer(0)
+    if poly.is_empty:
+        return [v]
+
+    min_x, min_y, max_x, max_y = poly.bounds
+    pieces: list[list[tuple[float, float]]] = []
+
+    if h >= w:
+        n = max(2, math.ceil(h / max_dim))
+        step = (max_y - min_y) / n
+        for i in range(n):
+            b = min_y + i * step
+            t = min_y + (i + 1) * step
+            cutter = box(min_x - 1.0, b - 1e-6, max_x + 1.0, t + 1e-6)
+            inter = poly.intersection(cutter)
+            geoms = [inter] if inter.geom_type == "Polygon" else [g for g in getattr(inter, "geoms", []) if g.geom_type == "Polygon"]
+            for g in geoms:
+                if g.area < 1.0:
+                    continue
+                vv = [(float(x), float(y)) for x, y in list(g.exterior.coords)[:-1]]
+                pieces.append(normalize_vertices(vv))
+    else:
+        n = max(2, math.ceil(w / max_dim))
+        step = (max_x - min_x) / n
+        for i in range(n):
+            l = min_x + i * step
+            r = min_x + (i + 1) * step
+            cutter = box(l - 1e-6, min_y - 1.0, r + 1e-6, max_y + 1.0)
+            inter = poly.intersection(cutter)
+            geoms = [inter] if inter.geom_type == "Polygon" else [g for g in getattr(inter, "geoms", []) if g.geom_type == "Polygon"]
+            for g in geoms:
+                if g.area < 1.0:
+                    continue
+                vv = [(float(x), float(y)) for x, y in list(g.exterior.coords)[:-1]]
+                pieces.append(normalize_vertices(vv))
+
+    return pieces if pieces else [v]
+
+
 def split_polygon_if_needed(vertices: list[tuple[float, float]], max_width: float) -> tuple[list[list[tuple[float, float]]], float]:
+    step = int(ROTATION_STEP_DEG)
+
+    # 1) Try WITHOUT any cut first.
+    # If any rotation fits width<=1.5m, keep whole part uncut.
+    best_uncut = None
+    for a in range(0, 360, step):
+        rv = normalize_vertices(rotate_vertices(vertices, float(a)))
+        w, h = bbox(rv)
+        if w <= max_width + FIT_EPS:
+            # Prefer shorter height to reduce used plate length.
+            key = (h, w)
+            if best_uncut is None or key < best_uncut[0]:
+                best_uncut = (key, rv, float(a))
+    if best_uncut is not None:
+        return [best_uncut[1]], best_uncut[2]
+
+    # 2) Only for parts that cannot fit width in any rotation, try width-driven cutting.
     best_score = None
     best_pieces: list[list[tuple[float, float]]] = []
     best_angle = 0.0
-    step = int(ROTATION_STEP_DEG)
     for a in range(0, 360, step):
         rv = normalize_vertices(rotate_vertices(vertices, float(a)))
         poly = Polygon(rv)
@@ -445,11 +508,13 @@ def split_polygon_if_needed(vertices: list[tuple[float, float]], max_width: floa
         total_area = sum(areas)
         piece_count = len(pieces)
         min_area = min(areas)
-        score = (total_area, -piece_count, min_area)
+        max_long_edge = max(max(*bbox(p)) for p in pieces)
+        score = (total_area, -max_long_edge, -piece_count, min_area)
         if best_score is None or score > best_score:
             best_score = score
             best_pieces = pieces
             best_angle = float(a)
+
     if not best_pieces:
         base = normalize_vertices(vertices)
         return [base], 0.0
@@ -479,8 +544,20 @@ class Placement:
     polygon: Polygon
 
 
+@dataclass
+class LayoutOptions:
+    skeleton_first: bool
+    prefer_contact_fit: bool
+    force_opposite_pair: bool
+    prefer_similar_area_unsplit: bool
+
+
 def rotate_vertices_90(vertices: list[tuple[float, float]]) -> list[tuple[float, float]]:
     return [(-y, x) for x, y in vertices]
+
+
+def mirror_vertices_x(vertices: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    return [(-x, y) for x, y in vertices]
 
 
 def normalize_vertices(vertices: list[tuple[float, float]]) -> list[tuple[float, float]]:
@@ -494,6 +571,14 @@ def bbox(vertices: list[tuple[float, float]]) -> tuple[float, float]:
     xs = [p[0] for p in vertices]
     ys = [p[1] for p in vertices]
     return max(xs) - min(xs), max(ys) - min(ys)
+
+
+def is_circle_like_part(p: Part) -> bool:
+    # Circle-like: near-square bbox and high fill ratio in bbox.
+    mm = max(p.w, p.h, 1.0)
+    ratio = abs(p.w - p.h) / mm
+    fill = p.area_mm2 / max(1.0, p.w * p.h)
+    return ratio <= 0.16 and fill >= 0.70 and p.slice_total == 1
 
 
 def load_parts(contour_dir: Path) -> list[Part]:
@@ -539,9 +624,56 @@ def load_parts(contour_dir: Path) -> list[Part]:
     return parts
 
 
-def place_parts(parts: list[Part]) -> tuple[list[Placement], list[Part], float]:
-    # Rule: anchor the largest part first, then place remaining parts by free-space search.
-    queue = sorted(parts, key=lambda p: p.area_mm2, reverse=True)
+def place_parts(parts: list[Part], options: LayoutOptions) -> tuple[list[Placement], list[Part], float]:
+    # Strategy aligned to target layout style:
+    # 1) place large irregular skeleton parts first
+    # 2) fill remaining cavities with circle-like parts
+    def pick_similar_unsplit_priority(candidates: list[Part]) -> tuple[list[Part], dict[str, str]]:
+        # Pairing rule: same-source unsplit parts first, avoid cross-object pairing.
+        source_groups: dict[str, list[Part]] = {}
+        for p in candidates:
+            if p.slice_total != 1:
+                continue
+            source_groups.setdefault(p.source, []).append(p)
+
+        chosen: list[Part] = []
+        partner_map: dict[str, str] = {}
+        for _src, group in source_groups.items():
+            if len(group) < 2:
+                continue
+            group.sort(key=lambda p: p.area_mm2, reverse=True)
+            i = 0
+            while i + 1 < len(group):
+                a = group[i]
+                b = group[i + 1]
+                rel = abs(a.area_mm2 - b.area_mm2) / max(a.area_mm2, b.area_mm2, 1.0)
+                # Same source is required; area-similarity still controls whether it's a valid pair.
+                if rel <= SIMILAR_AREA_RATIO:
+                    if a.area_mm2 >= b.area_mm2:
+                        chosen.extend([a, b])
+                    else:
+                        chosen.extend([b, a])
+                    partner_map[a.piece_id] = b.piece_id
+                    partner_map[b.piece_id] = a.piece_id
+                i += 2
+        return chosen, partner_map
+
+    preferred: list[Part] = []
+    preferred_ids: set[str] = set()
+    pair_partner: dict[str, str] = {}
+    if options.prefer_similar_area_unsplit:
+        preferred, pair_partner = pick_similar_unsplit_priority(parts)
+        preferred_ids = {p.piece_id for p in preferred}
+
+    remaining = [p for p in parts if p.piece_id not in preferred_ids]
+    if options.skeleton_first:
+        skeleton = [p for p in remaining if not is_circle_like_part(p)]
+        fillers = [p for p in remaining if is_circle_like_part(p)]
+        queue = preferred + sorted(skeleton, key=lambda p: p.area_mm2, reverse=True) + sorted(
+            fillers, key=lambda p: p.area_mm2, reverse=True
+        )
+    else:
+        queue = preferred + sorted(remaining, key=lambda p: p.area_mm2, reverse=True)
     placements: list[Placement] = []
     unplaced: list[Part] = []
     used_len = 0.0
@@ -557,18 +689,33 @@ def place_parts(parts: list[Part]) -> tuple[list[Placement], list[Part], float]:
     )
     plate_poly_tol = plate_poly.buffer(FIT_EPS)
 
-    def build_options(p: Part) -> list[tuple[bool, float, float, list[tuple[float, float]], Polygon]]:
-        # 仅考虑 0/90 两种
-        options: list[tuple[bool, float, float, list[tuple[float, float]], Polygon]] = []
-        v0 = p.vertices
-        w0, h0 = p.w, p.h
-        poly0 = Polygon(v0)
-        options.append((False, w0, h0, v0, poly0))
-        v1 = normalize_vertices(rotate_vertices_90(p.vertices))
-        w1, h1 = bbox(v1)
-        poly1 = Polygon(v1)
-        options.append((True, w1, h1, v1, poly1))
-        return options
+    def build_options(p: Part) -> list[tuple[bool, bool, float, float, list[tuple[float, float]], Polygon]]:
+        # Allow richer orientations so large concave parts can face each other.
+        # (0/90/180/270) + mirrored variants.
+        candidates: list[tuple[bool, bool, float, float, list[tuple[float, float]], Polygon]] = []
+        seen_sig: set[tuple] = set()
+
+        def add_variant(vv: list[tuple[float, float]], rot90_flag: bool, mirrored_flag: bool) -> None:
+            v = normalize_vertices(vv)
+            w, h = bbox(v)
+            sample_step = max(1, len(v) // 24)
+            sampled = tuple((round(x, 2), round(y, 2)) for x, y in v[::sample_step])
+            sig = (round(w, 2), round(h, 2), len(v), sampled)
+            if sig in seen_sig:
+                return
+            seen_sig.add(sig)
+            poly = Polygon(v)
+            candidates.append((rot90_flag, mirrored_flag, w, h, v, poly))
+
+        for ang in (0.0, 90.0, 180.0, 270.0):
+            add_variant(rotate_vertices(p.vertices, ang), rot90_flag=ang in (90.0, 270.0), mirrored_flag=False)
+            add_variant(
+                mirror_vertices_x(rotate_vertices(p.vertices, ang)),
+                rot90_flag=ang in (90.0, 270.0),
+                mirrored_flag=True,
+            )
+
+        return candidates
 
     def intersects_existing(moved: Polygon) -> bool:
         enlarged = moved.buffer(GAP / 2.0, join_style="mitre")
@@ -603,19 +750,42 @@ def place_parts(parts: list[Part]) -> tuple[list[Placement], list[Part], float]:
                     x += STEP_X
                 y += STEP_Y
 
-    for idx, p in enumerate(queue):
-        options = build_options(p)
+    def dominant_edge_angle_deg(poly: Polygon) -> float:
+        # Use the longest boundary segment as a proxy for "facing direction".
+        coords = list(poly.exterior.coords)
+        if len(coords) < 2:
+            return 0.0
+        best_len = -1.0
+        best_angle = 0.0
+        for i in range(len(coords) - 1):
+            x1, y1 = coords[i]
+            x2, y2 = coords[i + 1]
+            dx = x2 - x1
+            dy = y2 - y1
+            seg_len = math.hypot(dx, dy)
+            if seg_len > best_len + 1e-6:
+                best_len = seg_len
+                best_angle = math.degrees(math.atan2(dy, dx)) % 360.0
+        return best_angle
 
-        fit_options = [o for o in options if o[1] <= max_width]
+    def opposite_penalty_deg(a1: float, a2: float) -> float:
+        # 0 means perfectly opposite (180° apart), larger is worse.
+        diff = abs((a1 - a2 + 180.0) % 360.0 - 180.0)
+        return abs(diff - 180.0)
+
+    for idx, p in enumerate(queue):
+        orient_options = build_options(p)
+
+        fit_options = [o for o in orient_options if o[2] <= max_width]
         if not fit_options:
             unplaced.append(p)
             continue
 
         # Largest part: anchor at origin first.
         if idx == 0:
-            fit_options.sort(key=lambda x: (-x[1], x[2]))
+            fit_options.sort(key=lambda x: (-x[2], x[3]))
             anchored = None
-            for rotated, pw, ph, pverts, ppoly in fit_options:
+            for rotated, _mirrored, pw, ph, pverts, ppoly in fit_options:
                 moved = affinity.translate(ppoly, xoff=MARGIN, yoff=MARGIN)
                 if plate_poly_tol.contains(moved):
                     anchored = Placement(
@@ -647,8 +817,128 @@ def place_parts(parts: list[Part]) -> tuple[list[Placement], list[Part], float]:
         found: Placement | None = None
         best_key = None
         free_geom = free_space_geometry()
-        fit_options.sort(key=lambda x: x[2])
-        for rotated, pw, ph, pverts, ppoly in fit_options:
+        occ_raw = unary_union([pp.polygon for pp in placements]) if placements else None
+        pair_mate = None
+        pair_mate_id = pair_partner.get(p.piece_id)
+        if pair_mate_id:
+            pair_mate = next((old for old in placements if old.part.piece_id == pair_mate_id), None)
+
+        same_source_mate = next(
+            (
+                old
+                for old in placements
+                if old.part.source == p.source and not is_circle_like_part(old.part)
+            ),
+            None,
+        )
+
+        if pair_mate is not None:
+            fit_options.sort(key=lambda x: x[3])
+            pair_cx = pair_mate.x + pair_mate.part.w / 2.0
+            pair_cy = pair_mate.y + pair_mate.part.h / 2.0
+            y_candidates = (
+                pair_mate.y - 120.0,
+                pair_mate.y - 60.0,
+                pair_mate.y,
+                pair_mate.y + 60.0,
+                pair_mate.y + 120.0,
+            )
+            for rotated, _mirrored, pw, ph, pverts, ppoly in fit_options:
+                x_candidates = (
+                    pair_mate.x + pair_mate.part.w + GAP,
+                    pair_mate.x - pw - GAP,
+                    pair_mate.x + pair_mate.part.w / 2.0 - pw / 2.0,
+                )
+                for y in y_candidates:
+                    if y < MARGIN or y + ph > PLATE_L - MARGIN + FIT_EPS:
+                        continue
+                    for x in x_candidates:
+                        if x < MARGIN or x + pw > PLATE_W - MARGIN + FIT_EPS:
+                            continue
+                        moved = affinity.translate(ppoly, xoff=x, yoff=y)
+                        if not plate_poly_tol.contains(moved):
+                            continue
+                        if intersects_existing(moved):
+                            continue
+                        cand_used = max(used_len, y + ph + MARGIN)
+                        cx = x + pw / 2.0
+                        cy = y + ph / 2.0
+                        near_x = abs(cx - pair_cx)
+                        near_y = abs(cy - pair_cy)
+                        mate_dist = moved.distance(pair_mate.polygon)
+                        key = (cand_used, near_y, mate_dist, near_x)
+                        if best_key is None or key < best_key:
+                            best_key = key
+                            found = Placement(
+                                part=Part(
+                                    piece_id=p.piece_id,
+                                    source=p.source,
+                                    qty_index=p.qty_index,
+                                    slice_index=p.slice_index,
+                                    slice_total=p.slice_total,
+                                    cut_angle_deg=p.cut_angle_deg,
+                                    vertices=pverts,
+                                    area_mm2=p.area_mm2,
+                                    w=pw,
+                                    h=ph,
+                                ),
+                                x=x,
+                                y=y,
+                                rotated=rotated,
+                                polygon=moved,
+                            )
+
+        if found is None and options.force_opposite_pair and same_source_mate is not None:
+            fit_options.sort(key=lambda x: (0 if x[1] else 1, x[3], x[2]))
+            y_start = max(MARGIN, same_source_mate.y - 500.0)
+            y_end = min(PLATE_L - MARGIN, same_source_mate.y + same_source_mate.part.h + 500.0)
+            mate_angle = dominant_edge_angle_deg(same_source_mate.polygon)
+            for rotated, mirrored, pw, ph, pverts, ppoly in fit_options:
+                if not mirrored:
+                    continue
+                y = y_start
+                while y <= y_end:
+                    for x in (same_source_mate.x - 140.0, same_source_mate.x - 70.0, same_source_mate.x, same_source_mate.x + 70.0, same_source_mate.x + 140.0):
+                        if x < MARGIN or x + pw > PLATE_W - MARGIN + FIT_EPS:
+                            continue
+                        moved = affinity.translate(ppoly, xoff=x, yoff=y)
+                        if not plate_poly_tol.contains(moved):
+                            continue
+                        if intersects_existing(moved):
+                            continue
+                        cand_used = max(used_len, y + ph + MARGIN)
+                        opp_pen = opposite_penalty_deg(dominant_edge_angle_deg(moved), mate_angle)
+                        center_gap = abs((y + ph / 2.0) - (same_source_mate.y + same_source_mate.part.h / 2.0))
+                        mate_dist = moved.distance(same_source_mate.polygon)
+                        # Hard-prioritize opposite facing by longest edge, then optimize compactness.
+                        key = (opp_pen, cand_used, center_gap, mate_dist, abs(x - same_source_mate.x))
+                        if best_key is None or key < best_key:
+                            best_key = key
+                            found = Placement(
+                                part=Part(
+                                    piece_id=p.piece_id,
+                                    source=p.source,
+                                    qty_index=p.qty_index,
+                                    slice_index=p.slice_index,
+                                    slice_total=p.slice_total,
+                                    cut_angle_deg=p.cut_angle_deg,
+                                    vertices=pverts,
+                                    area_mm2=p.area_mm2,
+                                    w=pw,
+                                    h=ph,
+                                ),
+                                x=x,
+                                y=y,
+                                rotated=rotated,
+                                polygon=moved,
+                            )
+                    y += 10.0
+
+        if found is None:
+            fit_options.sort(key=lambda x: x[3])
+        for rotated, _mirrored, pw, ph, pverts, ppoly in fit_options:
+            if found is not None:
+                break
             for x, y in iter_candidates_in_free(free_geom, pw, ph):
                 moved = affinity.translate(ppoly, xoff=x, yoff=y)
                 if not plate_poly_tol.contains(moved):
@@ -656,7 +946,10 @@ def place_parts(parts: list[Part]) -> tuple[list[Placement], list[Part], float]:
                 if intersects_existing(moved):
                     continue
                 cand_used = max(used_len, y + ph + MARGIN)
-                key = (cand_used, y, x, ph, pw)
+                # Prefer compact length first, then top-down placement,
+                # then tighter contact with existing geometry (smaller distance).
+                contact_dist = moved.distance(occ_raw) if (occ_raw is not None and options.prefer_contact_fit) else 0.0
+                key = (cand_used, y, contact_dist, x, ph, pw)
                 if best_key is None or key < best_key:
                     best_key = key
                     found = Placement(
@@ -687,11 +980,9 @@ def place_parts(parts: list[Part]) -> tuple[list[Placement], list[Part], float]:
     return placements, unplaced, min(used_len, PLATE_L)
 
 
-def make_svg(placements: list[Placement], unplaced: list[Part], used_len: float, out_svg: Path) -> str:
+def make_svg(placements: list[Placement], used_len: float, out_svg: Path) -> str:
     pad = 40.0
-    max_unplaced_w = max((p.w for p in unplaced), default=300.0)
-    right_pool_w = max(520.0, max_unplaced_w + 220.0)
-    vb_w = PLATE_W + right_pool_w + 2 * pad
+    vb_w = PLATE_W + 2 * pad
     vb_h = PLATE_L + 2 * pad
     lines: list[str] = []
     lines.append(
@@ -700,13 +991,6 @@ def make_svg(placements: list[Placement], unplaced: list[Part], used_len: float,
     lines.append('<rect x="0" y="0" width="100%" height="100%" fill="#0b1220"/>')
     lines.append(
         f'<rect id="plateRect" x="{pad:.2f}" y="{pad:.2f}" width="{PLATE_W:.2f}" height="{PLATE_L:.2f}" fill="#111827" stroke="#94a3b8" stroke-width="2"/>'
-    )
-    pool_x = pad + PLATE_W + 80.0
-    lines.append(
-        f'<rect x="{pool_x-20:.2f}" y="{pad:.2f}" width="{right_pool_w-60:.2f}" height="{PLATE_L:.2f}" fill="#0f172a" stroke="#334155" stroke-width="1.2" rx="8"/>'
-    )
-    lines.append(
-        f'<text x="{pool_x:.2f}" y="{pad + 28:.2f}" fill="#93c5fd" font-size="20" font-family="Segoe UI, Microsoft YaHei">Unplaced Pool (Draggable)</text>'
     )
     if used_len > 0:
         lines.append(
@@ -721,30 +1005,148 @@ def make_svg(placements: list[Placement], unplaced: list[Part], used_len: float,
             sy = pad + pl.y + y
             pts.append(f"{sx:.2f},{sy:.2f}")
         lines.append(
-            f'<polygon class="main-piece draggable-piece placed-piece" data-piece-key="{piece_key}" points="{" ".join(pts)}" data-orig-points="{" ".join(pts)}" fill="{color}" fill-opacity="0.28" stroke="{color}" stroke-width="1.2"/>'
+            f'<polygon class="main-piece placed-piece" data-piece-key="{piece_key}" points="{" ".join(pts)}" fill="{color}" fill-opacity="0.28" stroke="{color}" stroke-width="1.2"/>'
         )
-
-    pool_cursor_y = pad + 60.0
-    pool_gap = 24.0
-    for p in unplaced:
-        color = _color_from_source(p.source)
-        piece_key = html_lib.escape(p.piece_id, quote=True)
-        pts = []
-        for x, y in p.vertices:
-            sx = pool_x + x
-            sy = pool_cursor_y + y
-            pts.append(f"{sx:.2f},{sy:.2f}")
-        lines.append(
-            f'<polygon class="main-piece draggable-piece unplaced-piece" data-piece-key="{piece_key}" points="{" ".join(pts)}" data-orig-points="{" ".join(pts)}" fill="{color}" fill-opacity="0.22" stroke="{color}" stroke-dasharray="6 4" stroke-width="1.4"/>'
-        )
-        lines.append(
-            f'<text x="{pool_x:.2f}" y="{pool_cursor_y + p.h + 16:.2f}" fill="#93c5fd" font-size="12" font-family="Segoe UI, Microsoft YaHei">#{p.qty_index}-{p.slice_index}/{p.slice_total}</text>'
-        )
-        pool_cursor_y += p.h + pool_gap + 24.0
     lines.append("</svg>")
     svg_text = "\n".join(lines)
     out_svg.write_text(svg_text, encoding="utf-8")
     return svg_text
+
+
+def write_sliced_parts_dxf(parts: list[Part], out_dxf: Path, scale_factor: float = 1.0) -> Path:
+    # Export already-split parts to a single DXF for external nesting tools.
+    doc = ezdxf.new("R2010")
+    doc.header["$INSUNITS"] = 4  # millimeters
+    doc.header["$MEASUREMENT"] = 1  # metric
+    doc.header["$LUNITS"] = 2  # decimal
+    msp = doc.modelspace()
+
+    # Arrange slices in rows to avoid overlap while keeping original geometry.
+    gap_x = 120.0
+    gap_y = 220.0
+    cursor_x = 0.0
+    cursor_y = 0.0
+    row_h = 0.0
+    row_max_w = 12000.0
+
+    for idx, p in enumerate(parts, start=1):
+        if cursor_x > 0 and (cursor_x + p.w) > row_max_w:
+            cursor_x = 0.0
+            cursor_y += row_h + gap_y
+            row_h = 0.0
+
+        pts = [((x + cursor_x) * scale_factor, (y + cursor_y) * scale_factor) for x, y in p.vertices]
+        if pts and pts[0] != pts[-1]:
+            pts.append(pts[0])
+        msp.add_lwpolyline(pts, dxfattribs={"closed": True})
+
+        cursor_x += p.w + gap_x
+        row_h = max(row_h, p.h)
+
+    out_dxf.parent.mkdir(parents=True, exist_ok=True)
+    doc.saveas(str(out_dxf))
+    return out_dxf
+
+
+def _safe_name(name: str) -> str:
+    return re.sub(r"[^\w\-\.]+", "_", name, flags=re.UNICODE).strip("_")
+
+
+def secondary_split_for_export(parts: list[Part]) -> list[Part]:
+    # Second-stage split for very slender tall slices to improve external nesting fit.
+    out: list[Part] = []
+    for p in parts:
+        if not (p.w <= SECOND_SPLIT_MAX_W and p.h >= SECOND_SPLIT_MIN_H):
+            out.append(p)
+            continue
+
+        poly = Polygon(p.vertices)
+        min_x, min_y, max_x, max_y = poly.bounds
+        mid_y = (min_y + max_y) / 2.0
+        clips = [
+            box(min_x - 1.0, min_y - 1.0, max_x + 1.0, mid_y),
+            box(min_x - 1.0, mid_y, max_x + 1.0, max_y + 1.0),
+        ]
+
+        split_polys: list[Polygon] = []
+        for clip in clips:
+            inter = poly.intersection(clip)
+            if inter.is_empty:
+                continue
+            geoms = [inter]
+            if hasattr(inter, "geoms"):
+                geoms = list(inter.geoms)
+            for g in geoms:
+                if isinstance(g, Polygon) and g.area > 1.0:
+                    split_polys.append(g)
+
+        if len(split_polys) < 2:
+            out.append(p)
+            continue
+
+        split_polys.sort(key=lambda g: g.area, reverse=True)
+        kept = split_polys[:2]
+        for idx, g in enumerate(kept, start=1):
+            verts = normalize_vertices(list(g.exterior.coords)[:-1])
+            w, h = bbox(verts)
+            out.append(
+                Part(
+                    piece_id=f"{p.piece_id}|ss{idx}/2",
+                    source=p.source,
+                    qty_index=p.qty_index,
+                    slice_index=p.slice_index,
+                    slice_total=p.slice_total,
+                    cut_angle_deg=p.cut_angle_deg,
+                    vertices=verts,
+                    area_mm2=float(g.area),
+                    w=w,
+                    h=h,
+                )
+            )
+    return out
+
+
+def write_sliced_parts_bundle(
+    parts: list[Part],
+    out_dir: Path,
+    merged_name: str = "sliced_parts_for_nesting.dxf",
+    zip_name: str = "sliced_parts_dxf_bundle.zip",
+    scale_factor: float = 1.0,
+) -> tuple[Path, Path, int]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    parts_dir = out_dir / "sliced_parts_dxf"
+    parts_dir.mkdir(parents=True, exist_ok=True)
+
+    # Clean old per-part files to avoid stale outputs.
+    for old in parts_dir.glob("*.dxf"):
+        old.unlink(missing_ok=True)
+
+    export_parts = secondary_split_for_export(parts)
+
+    count = 0
+    for i, p in enumerate(export_parts, start=1):
+        doc = ezdxf.new("R2010")
+        doc.header["$INSUNITS"] = 4  # millimeters
+        doc.header["$MEASUREMENT"] = 1  # metric
+        doc.header["$LUNITS"] = 2  # decimal
+        msp = doc.modelspace()
+        pts = [(x * scale_factor, y * scale_factor) for x, y in p.vertices]
+        if pts and pts[0] != pts[-1]:
+            pts.append(pts[0])
+        msp.add_lwpolyline(pts, dxfattribs={"closed": True})
+        # Include piece_id + running index to avoid accidental overwrite after secondary split.
+        base = _safe_name(f"{p.piece_id}_{p.source}_q{p.qty_index}_s{p.slice_index}-{p.slice_total}_{i}")
+        out_file = parts_dir / f"{base}.dxf"
+        doc.saveas(str(out_file))
+        count += 1
+
+    zip_path = out_dir / zip_name
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for f in sorted(parts_dir.glob("*.dxf")):
+            zf.write(f, arcname=f.name)
+
+    merged = write_sliced_parts_dxf(export_parts, out_dir / merged_name, scale_factor=scale_factor)
+    return merged, zip_path, count
 
 
 def main() -> int:
@@ -758,70 +1160,142 @@ def main() -> int:
         print("No contour parts found.")
         return 1
 
-    placements, unplaced, used_len = place_parts(parts)
-    placed_area = sum(p.part.area_mm2 for p in placements)
-    plate_area = PLATE_W * PLATE_L
-    utilization = (placed_area / plate_area * 100.0) if plate_area > 0 else 0.0
+    export_dxf_name = "sliced_parts_for_deepnest.dxf"
+    export_zip_name = "sliced_parts_dxf_bundle_for_deepnest.zip"
+    sliced_dxf, sliced_zip, sliced_count = write_sliced_parts_bundle(
+        parts,
+        out_dir,
+        merged_name=export_dxf_name,
+        zip_name=export_zip_name,
+        scale_factor=DEEPNEST_COMPAT_SCALE,
+    )
 
-    out_svg = out_dir / "plate_1500x13000_layout.svg"
-    svg_inline = make_svg(placements, unplaced, used_len, out_svg)
+    if FAST_EXPORT_ONLY:
+        print("Export-only mode enabled, layout solving skipped.")
+        print("Sliced DXF:", sliced_dxf)
+        print("Sliced ZIP:", sliced_zip)
+        print("Sliced piece files:", sliced_count)
+        return 0
 
-    report = {
-        "plate": {"width_mm": PLATE_W, "length_mm": PLATE_L, "gap_mm": GAP, "margin_mm": MARGIN},
-        "method": "polygon_collision_area_desc_skip_rot36",
-        "stats": {
-            "total_requested_parts": len(parts),
-            "placed_parts": len(placements),
-            "unplaced_parts": len(unplaced),
-            "used_length_mm": round(used_len, 2),
-            "remaining_length_mm": round(max(0.0, PLATE_L - used_len), 2),
-            "placed_area_mm2": round(placed_area, 2),
-            "plate_area_mm2": round(plate_area, 2),
-            "utilization_percent": round(utilization, 2),
-        },
-        "placements": [
-            {
-                "source": p.part.source,
-                "piece_id": p.part.piece_id,
-                "qty_index": p.part.qty_index,
-                "slice_index": p.part.slice_index,
-                "slice_total": p.part.slice_total,
-                "cut_angle_deg": p.part.cut_angle_deg,
-                "x_mm": round(p.x, 2),
-                "y_mm": round(p.y, 2),
-                "w_mm": round(p.part.w, 2),
-                "h_mm": round(p.part.h, 2),
-                "rotated_90": p.rotated,
-            }
-            for p in placements
-        ],
-        "unplaced": [
-            {
-                "source": p.source,
-                "piece_id": p.piece_id,
-                "qty_index": p.qty_index,
-                "slice_index": p.slice_index,
-                "slice_total": p.slice_total,
-                "cut_angle_deg": p.cut_angle_deg,
-                "w_mm": round(p.w, 2),
-                "h_mm": round(p.h, 2),
-            }
-            for p in unplaced
-        ],
-        "preview_svg": str(out_svg.name),
-    }
-    out_json = out_dir / "plate_1500x13000_layout.json"
-    out_json.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    piece_library = build_piece_library(parts, placements)
-    out_html = write_layout_preview(report, out_dir, piece_library, svg_inline)
+    variants: list[tuple[str, LayoutOptions]] = []
+    for sf in (1, 0):
+        for pc in (1, 0):
+            for op in (1, 0):
+                for sa in (1, 0):
+                    key = f"sf{sf}_pc{pc}_op{op}_sa{sa}"
+                    variants.append(
+                        (
+                            key,
+                            LayoutOptions(
+                                skeleton_first=bool(sf),
+                                prefer_contact_fit=bool(pc),
+                                force_opposite_pair=bool(op),
+                                prefer_similar_area_unsplit=bool(sa),
+                            ),
+                        )
+                    )
+    variant_map = {k: f"layout_preview_{k}.html" for k, _ in variants}
+    default_key = "sf1_pc1_op1_sa1"
+
+    for key, opts in variants:
+        placements, unplaced, used_len = place_parts(parts, opts)
+        placed_area = sum(p.part.area_mm2 for p in placements)
+        plate_area = PLATE_W * PLATE_L
+        utilization = (placed_area / plate_area * 100.0) if plate_area > 0 else 0.0
+
+        out_svg = out_dir / f"plate_1500x13000_layout_{key}.svg"
+        svg_inline = make_svg(placements, used_len, out_svg)
+
+        report = {
+            "plate": {"width_mm": PLATE_W, "length_mm": PLATE_L, "gap_mm": GAP, "margin_mm": MARGIN},
+            "method": "polygon_collision_area_desc_skip_rot36",
+            "options": {
+                "skeleton_first": opts.skeleton_first,
+                "prefer_contact_fit": opts.prefer_contact_fit,
+                "force_opposite_pair": opts.force_opposite_pair,
+                "prefer_similar_area_unsplit": opts.prefer_similar_area_unsplit,
+            },
+            "stats": {
+                "total_requested_parts": len(parts),
+                "placed_parts": len(placements),
+                "unplaced_parts": len(unplaced),
+                "used_length_mm": round(used_len, 2),
+                "remaining_length_mm": round(max(0.0, PLATE_L - used_len), 2),
+                "placed_area_mm2": round(placed_area, 2),
+                "plate_area_mm2": round(plate_area, 2),
+                "utilization_percent": round(utilization, 2),
+            },
+            "placements": [
+                {
+                    "source": p.part.source,
+                    "piece_id": p.part.piece_id,
+                    "qty_index": p.part.qty_index,
+                    "slice_index": p.part.slice_index,
+                    "slice_total": p.part.slice_total,
+                    "cut_angle_deg": p.part.cut_angle_deg,
+                    "x_mm": round(p.x, 2),
+                    "y_mm": round(p.y, 2),
+                    "w_mm": round(p.part.w, 2),
+                    "h_mm": round(p.part.h, 2),
+                    "rotated_90": p.rotated,
+                }
+                for p in placements
+            ],
+            "unplaced": [
+                {
+                    "source": p.source,
+                    "piece_id": p.piece_id,
+                    "qty_index": p.qty_index,
+                    "slice_index": p.slice_index,
+                    "slice_total": p.slice_total,
+                    "cut_angle_deg": p.cut_angle_deg,
+                    "w_mm": round(p.w, 2),
+                    "h_mm": round(p.h, 2),
+                }
+                for p in unplaced
+            ],
+            "preview_svg": str(out_svg.name),
+        }
+
+        out_json = out_dir / f"plate_1500x13000_layout_{key}.json"
+        out_json.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        piece_library = build_piece_library(parts, placements)
+        out_html = out_dir / f"layout_preview_{key}.html"
+        write_layout_preview(
+            report,
+            out_html,
+            piece_library,
+            svg_inline,
+            key,
+            variant_map,
+            export_dxf_name,
+            export_zip_name,
+        )
+
+        # Keep compatibility names pointing to default variant.
+        if key == default_key:
+            (out_dir / "plate_1500x13000_layout.json").write_text(
+                json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            (out_dir / "plate_1500x13000_layout.svg").write_text(svg_inline, encoding="utf-8")
+            write_layout_preview(
+                report,
+                out_dir / "layout_preview.html",
+                piece_library,
+                svg_inline,
+                key,
+                variant_map,
+                export_dxf_name,
+                export_zip_name,
+            )
+
+        print(f"[{key}] Placed {len(placements)}/{len(parts)} parts, used length {used_len:.2f} mm, utilization {utilization:.2f}%.")
 
     print("Layout generated.")
-    print("JSON:", out_json)
-    print("SVG:", out_svg)
-    print("HTML:", out_html)
-    print(
-        f"Placed {len(placements)}/{len(parts)} parts, used length {used_len:.2f} mm, utilization {utilization:.2f}%."
-    )
+    print("Default HTML:", out_dir / "layout_preview.html")
+    print("Sliced DXF:", sliced_dxf)
+    print("Sliced ZIP:", sliced_zip)
+    print("Sliced piece files:", sliced_count)
     return 0
 
 
